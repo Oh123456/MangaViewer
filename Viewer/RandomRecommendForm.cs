@@ -6,20 +6,22 @@ public sealed class RandomRecommendForm : Form
     private readonly NumericUpDown minImageCountBox = new();
     private readonly NumericUpDown maxImageCountBox = new();
     private readonly CheckBox cycleRandomCheckBox = new();
+    private readonly CheckBox untaggedOnlyCheckBox = new();
 
     public int RecommendCount => (int)countBox.Value;
     public int MinImageCount => (int)minImageCountBox.Value;
     public int? MaxImageCount => maxImageCountBox.Value <= 0 ? null : (int)maxImageCountBox.Value;
     public bool CycleRandomEnabled => cycleRandomCheckBox.Checked;
+    public bool UntaggedOnly => untaggedOnlyCheckBox.Checked;
     public bool CycleResetRequested { get; private set; }
 
-    public RandomRecommendForm(int maxCount, int initialCount, int initialMinImageCount, int initialMaxImageCount, bool initialCycleRandomEnabled)
+    public RandomRecommendForm(int maxCount, int initialCount, int initialMinImageCount, int initialMaxImageCount,
+        bool initialCycleRandomEnabled, bool initialUntaggedOnly,
+        Func<int, int?, bool, bool, (int Total, int Remaining)> getCandidateCounts)
     {
         Text = "랜덤 추천";
         AppIcons.ApplyTo(this);
-        Width = 360;
-        Height = 264;
-        MinimumSize = new Size(340, 250);
+        ClientSize = new Size(380, 302);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterParent;
         MinimizeBox = false;
@@ -29,13 +31,15 @@ public sealed class RandomRecommendForm : Form
         {
             Dock = DockStyle.Fill,
             Padding = new Padding(12),
-            RowCount = 6,
+            RowCount = 8,
             ColumnCount = 2
         };
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 112));
@@ -80,9 +84,18 @@ public sealed class RandomRecommendForm : Form
         cycleRandomCheckBox.Dock = DockStyle.Fill;
         cycleRandomCheckBox.TextAlign = ContentAlignment.MiddleLeft;
 
+        untaggedOnlyCheckBox.Text = "태그 없는 항목만";
+        untaggedOnlyCheckBox.Checked = initialUntaggedOnly;
+        untaggedOnlyCheckBox.Dock = DockStyle.Fill;
+
         var hintLabel = new Label
         {
-            Text = string.Format(Localization.T("현재 목록 후보: {0}개 / 최대 0은 제한 없음"), maxCount),
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft
+        };
+        var limitLabel = new Label
+        {
+            Text = "최대 0은 제한 없음",
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleLeft
         };
@@ -110,10 +123,27 @@ public sealed class RandomRecommendForm : Form
             DialogResult = DialogResult.Cancel,
             Width = 80
         };
+
+        void UpdateCandidateCounts()
+        {
+            var counts = getCandidateCounts(MinImageCount, MaxImageCount, UntaggedOnly, CycleResetRequested);
+            hintLabel.Text = string.Format(Localization.T("후보 {0:N0}개"), counts.Total);
+            if (CycleRandomEnabled)
+            {
+                hintLabel.Text += $" / {string.Format(Localization.T("순회 남음 {0}개"), counts.Remaining.ToString("N0"))}";
+            }
+
+            okButton.Enabled = counts.Total > 0;
+        }
+
+        minImageCountBox.ValueChanged += (_, _) => UpdateCandidateCounts();
+        maxImageCountBox.ValueChanged += (_, _) => UpdateCandidateCounts();
+        cycleRandomCheckBox.CheckedChanged += (_, _) => UpdateCandidateCounts();
+        untaggedOnlyCheckBox.CheckedChanged += (_, _) => UpdateCandidateCounts();
         resetCycleButton.Click += (_, _) =>
         {
             CycleResetRequested = true;
-            resetCycleButton.Text = Localization.T("초기화됨");
+            UpdateCandidateCounts();
         };
 
         buttons.Controls.AddRange([okButton, resetCycleButton, cancelButton]);
@@ -124,11 +154,15 @@ public sealed class RandomRecommendForm : Form
         root.Controls.Add(maxImageCountLabel, 0, 2);
         root.Controls.Add(maxImageCountBox, 1, 2);
         root.Controls.Add(cycleRandomCheckBox, 1, 3);
-        root.Controls.Add(hintLabel, 1, 4);
-        root.Controls.Add(buttons, 0, 5);
+        root.Controls.Add(untaggedOnlyCheckBox, 1, 4);
+        root.Controls.Add(limitLabel, 1, 5);
+        root.Controls.Add(hintLabel, 0, 6);
+        root.SetColumnSpan(hintLabel, 2);
+        root.Controls.Add(buttons, 0, 7);
         root.SetColumnSpan(buttons, 2);
         Controls.Add(root);
         Localization.ApplyTo(this);
+        UpdateCandidateCounts();
 
         AcceptButton = okButton;
         CancelButton = cancelButton;

@@ -25,6 +25,7 @@ public sealed class AppSettings
     public int RandomRecommendMinImageCount { get; set; }
     public int RandomRecommendMaxImageCount { get; set; }
     public bool RandomRecommendCycleEnabled { get; set; }
+    public bool RandomRecommendUntaggedOnly { get; set; }
 
     public static AppSettings Current => current ??= Load();
 

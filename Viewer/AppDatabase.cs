@@ -2416,6 +2416,20 @@ public sealed class AppDatabase
             return [];
         }
 
+        if (folderIds is { Count: > 800 })
+        {
+            var combinedTags = new Dictionary<long, List<string>>();
+            foreach (var batch in folderIds.Distinct().Chunk(800))
+            {
+                foreach (var entry in GetTagsForFolders(connection, batch))
+                {
+                    combinedTags.Add(entry.Key, entry.Value);
+                }
+            }
+
+            return combinedTags;
+        }
+
         using var command = connection.CreateCommand();
         var where = "";
         if (folderIds is not null)

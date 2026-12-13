@@ -65,7 +65,7 @@ public sealed class Form1 : Form
 
     private List<FolderItem> folders = [];
     private List<FolderItem> randomFolders = [];
-    private readonly HashSet<string> cycleRandomUsedKeys = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<RandomCycleFilter, HashSet<string>> randomCycleHistory = new();
     private readonly List<string> activeTagFilters = [];
     private readonly List<string> excludedTagFilters = [];
     private readonly List<string> allTagNames = [];
@@ -79,11 +79,14 @@ public sealed class Form1 : Form
     private int currentPageIndex;
     private int pageSize = 500;
     private int totalFolderCount;
-    private string? cycleRandomSignature;
+    private FolderListMode randomSourceMode;
     private CancellationTokenSource? scanCancellationTokenSource;
     private CancellationTokenSource? thumbnailLoadCancellationTokenSource;
 
     private readonly record struct FolderListViewport(long? TopFolderId, int TopIndex);
+    private readonly record struct RandomCycleFilter(bool VideoMode, FolderListMode ListMode, FolderSearchField SearchField,
+        string SearchText, string TagFilters, TagFilterMode TagMode, QuickFilterMode QuickFilter,
+        int MinimumCount, int? MaximumCount, bool UntaggedOnly);
     private readonly record struct FolderMoveResult(int MovedCount, bool IsCanceled, Exception? Exception);
 
     public Form1()
@@ -323,8 +326,13 @@ public sealed class Form1 : Form
                 return;
             }
 
-            cycleRandomSignature = null;
-            cycleRandomUsedKeys.Clear();
+            if (tabs.TabPages.Contains(randomTabPage))
+            {
+                suppressTabChanged = true;
+                tabs.TabPages.Remove(randomTabPage);
+                suppressTabChanged = false;
+                randomFolders = [];
+            }
             selectedFolder = null;
             currentPageIndex = 0;
             LoadFolders(autoSelectFirst: true);
@@ -1516,19 +1524,28 @@ public sealed class Form1 : Form
 
     private void ShowRandomFolders()
     {
-        var mediaName = IsVideoMode() ? "영상" : "이미지";
+        var videoMode = IsVideoMode();
+        var mediaName = videoMode ? "영상" : "이미지";
+        var sourceMode = tabs.SelectedTab == randomTabPage ? randomSourceMode : GetCurrentFolderListMode();
+        var searchField = GetCurrentSearchField();
+        var searchText = searchBox.Text;
         var tagFilterMode = GetCurrentTagFilterMode();
         var quickFilterMode = GetCurrentQuickFilterMode();
+        var tagFilters = System.Text.Json.JsonSerializer.Serialize(new[]
+        {
+            activeTagFilters.Order(StringComparer.OrdinalIgnoreCase),
+            excludedTagFilters.Order(StringComparer.OrdinalIgnoreCase)
+        });
         var allCandidates = database.GetFolders(
-            GetCurrentFolderListMode(),
+            sourceMode,
             GetCurrentSortMode(),
-            GetCurrentSearchField(),
-            searchBox.Text,
+            searchField,
+            searchText,
             activeTagFilters,
             excludedTagFilters,
             tagFilterMode,
             quickFilterMode,
-            IsVideoMode());
+            videoMode);
         if (allCandidates.Count == 0)
         {
             MessageBox.Show(this, $"랜덤으로 고를 {mediaName} 폴더가 없습니다.", "랜덤", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -1542,21 +1559,42 @@ public sealed class Form1 : Form
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
         var seriesImageCounts = database.GetSeriesImageCounts(seriesNames);
-        var firstSeriesFolders = database.GetFirstFoldersInSeries(seriesNames, IsVideoMode());
-        var baseCandidates = BuildRandomCandidates(allCandidates, seriesImageCounts, firstSeriesFolders, 0, null, IsVideoMode());
-        var candidateCount = baseCandidates.Count;
-        if (candidateCount == 0)
+        var firstSeriesFolders = database.GetFirstFoldersInSeries(seriesNames, videoMode);
+        var baseCandidates = BuildRandomCandidates(allCandidates, seriesImageCounts, firstSeriesFolders, videoMode);
+
+        RandomCycleFilter GetCycleFilter(int minimum, int? maximum, bool untaggedOnly)
         {
-            MessageBox.Show(this, $"랜덤으로 고를 {mediaName} 폴더가 없습니다.", "랜덤", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
+            return new RandomCycleFilter(videoMode, sourceMode, searchField, searchText, tagFilters, tagFilterMode,
+                quickFilterMode, minimum, maximum, untaggedOnly);
+        }
+
+        IEnumerable<FolderItem> GetFilteredCandidates(int minimum, int? maximum, bool untaggedOnly)
+        {
+            return baseCandidates.Where(candidate =>
+                candidate.MediaCount >= minimum && (maximum is null || candidate.MediaCount <= maximum.Value) &&
+                (!untaggedOnly || candidate.Folder.Tags.Count == 0)).Select(candidate => candidate.Folder);
+        }
+
+        (int Total, int Remaining) GetCandidateCounts(int minimum, int? maximum, bool untaggedOnly, bool resetRequested)
+        {
+            var candidates = GetFilteredCandidates(minimum, maximum, untaggedOnly).ToList();
+            if (!resetRequested && randomCycleHistory.TryGetValue(GetCycleFilter(minimum, maximum, untaggedOnly), out var usedKeys))
+            {
+                var remaining = candidates.Count(folder => !usedKeys.Contains(GetCycleRandomKey(folder)));
+                return (candidates.Count, remaining == 0 ? candidates.Count : remaining);
+            }
+
+            return (candidates.Count, candidates.Count);
         }
 
         using var dialog = new RandomRecommendForm(
-            candidateCount,
+            baseCandidates.Count,
             AppSettings.Current.RandomRecommendCount,
             AppSettings.Current.RandomRecommendMinImageCount,
             AppSettings.Current.RandomRecommendMaxImageCount,
-            AppSettings.Current.RandomRecommendCycleEnabled);
+            AppSettings.Current.RandomRecommendCycleEnabled,
+            AppSettings.Current.RandomRecommendUntaggedOnly,
+            GetCandidateCounts);
         if (dialog.ShowDialog(this) != DialogResult.OK)
         {
             return;
@@ -1566,37 +1604,38 @@ public sealed class Form1 : Form
         AppSettings.Current.RandomRecommendMinImageCount = dialog.MinImageCount;
         AppSettings.Current.RandomRecommendMaxImageCount = dialog.MaxImageCount ?? 0;
         AppSettings.Current.RandomRecommendCycleEnabled = dialog.CycleRandomEnabled;
+        AppSettings.Current.RandomRecommendUntaggedOnly = dialog.UntaggedOnly;
         AppSettings.Save();
+        var cycleFilter = GetCycleFilter(dialog.MinImageCount, dialog.MaxImageCount, dialog.UntaggedOnly);
         if (dialog.CycleResetRequested)
         {
-            cycleRandomSignature = null;
-            cycleRandomUsedKeys.Clear();
+            randomCycleHistory.Remove(cycleFilter);
         }
 
-        var filteredCandidates = BuildRandomCandidates(allCandidates, seriesImageCounts, firstSeriesFolders, dialog.MinImageCount, dialog.MaxImageCount, IsVideoMode());
+        var filteredCandidates = GetFilteredCandidates(dialog.MinImageCount, dialog.MaxImageCount, dialog.UntaggedOnly).ToList();
         if (filteredCandidates.Count == 0)
         {
-            MessageBox.Show(this, $"{mediaName} 개수 조건에 맞는 랜덤 후보가 없습니다.", "랜덤", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, Localization.T("조건에 맞는 랜덤 후보가 없습니다."), Localization.T("랜덤"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
         var candidatePool = filteredCandidates;
         var cycleText = "";
+        HashSet<string>? usedKeys = null;
         if (dialog.CycleRandomEnabled)
         {
-            var nextSignature = BuildCycleRandomSignature(filteredCandidates);
-            if (!string.Equals(cycleRandomSignature, nextSignature, StringComparison.Ordinal))
+            if (!randomCycleHistory.TryGetValue(cycleFilter, out usedKeys))
             {
-                cycleRandomSignature = nextSignature;
-                cycleRandomUsedKeys.Clear();
+                usedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                randomCycleHistory.Add(cycleFilter, usedKeys);
             }
 
             candidatePool = filteredCandidates
-                .Where(folder => !cycleRandomUsedKeys.Contains(GetCycleRandomKey(folder)))
+                .Where(folder => !usedKeys.Contains(GetCycleRandomKey(folder)))
                 .ToList();
             if (candidatePool.Count == 0)
             {
-                cycleRandomUsedKeys.Clear();
+                usedKeys.Clear();
                 candidatePool = filteredCandidates;
             }
         }
@@ -1607,28 +1646,27 @@ public sealed class Form1 : Form
             .Take(targetCount)
             .ToList();
 
-        if (dialog.CycleRandomEnabled)
+        if (usedKeys is not null)
         {
-            var resetAfterThisPick = candidatePool.Count <= dialog.RecommendCount;
-            if (resetAfterThisPick)
+            var remainingCount = candidatePool.Count - recommendedFolders.Count;
+            if (remainingCount == 0)
             {
-                cycleRandomUsedKeys.Clear();
-                cycleText = $" / {Localization.T("순회 초기화")}";
+                randomCycleHistory.Remove(cycleFilter);
             }
             else
             {
                 foreach (var recommendedFolder in recommendedFolders)
                 {
-                    cycleRandomUsedKeys.Add(GetCycleRandomKey(recommendedFolder));
+                    usedKeys.Add(GetCycleRandomKey(recommendedFolder));
                 }
-
-                var remainingCount = filteredCandidates.Count - cycleRandomUsedKeys.Count;
-                cycleText = $" / {string.Format(Localization.T("순회 남음 {0}개"), remainingCount.ToString("N0"))}";
             }
+
+            cycleText = $" / {string.Format(Localization.T("순회 남음 {0}개"), remainingCount.ToString("N0"))}";
         }
 
         folders = recommendedFolders;
         randomFolders = folders;
+        randomSourceMode = sourceMode;
         totalFolderCount = folders.Count;
 
         suppressTabChanged = true;
@@ -1643,19 +1681,7 @@ public sealed class Form1 : Form
         selectedFolder = null;
         PopulateFolderList(null, autoSelectFirst: true);
         var maxImageText = dialog.MaxImageCount is null ? "제한 없음" : dialog.MaxImageCount.Value.ToString("N0");
-        var visibleCandidateCount = dialog.CycleRandomEnabled ? candidatePool.Count : filteredCandidates.Count;
-        statusLabel.Text = $"랜덤 추천 {folders.Count}개 / 후보 {visibleCandidateCount:N0}개 / {mediaName} {dialog.MinImageCount:N0}-{maxImageText}{cycleText}";
-    }
-
-    private static string BuildCycleRandomSignature(IReadOnlyList<FolderItem> candidates)
-    {
-        var hashCode = new HashCode();
-        foreach (var candidateKey in candidates.Select(GetCycleRandomKey).Order(StringComparer.OrdinalIgnoreCase))
-        {
-            hashCode.Add(candidateKey, StringComparer.OrdinalIgnoreCase);
-        }
-
-        return $"{candidates.Count}:{hashCode.ToHashCode()}";
+        statusLabel.Text = $"랜덤 추천 {folders.Count}개 / 후보 {filteredCandidates.Count:N0}개 / {mediaName} {dialog.MinImageCount:N0}-{maxImageText}{cycleText}";
     }
 
     private static string GetCycleRandomKey(FolderItem folder)
@@ -1665,15 +1691,13 @@ public sealed class Form1 : Form
             : $"series:{folder.SeriesName.Trim()}";
     }
 
-    private static List<FolderItem> BuildRandomCandidates(
+    private static List<(FolderItem Folder, int MediaCount)> BuildRandomCandidates(
         IReadOnlyList<FolderItem> candidates,
         IReadOnlyDictionary<string, int> seriesImageCounts,
         IReadOnlyDictionary<string, FolderItem> firstSeriesFolders,
-        int minImageCount,
-        int? maxImageCount,
         bool videoMode)
     {
-        var result = new List<FolderItem>();
+        var result = new List<(FolderItem Folder, int MediaCount)>();
         var addedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var candidate in candidates)
         {
@@ -1683,20 +1707,15 @@ public sealed class Form1 : Form
                 : string.IsNullOrWhiteSpace(seriesName)
                     ? candidate.ImageCount
                     : seriesImageCounts.GetValueOrDefault(seriesName, candidate.ImageCount);
-            if (imageCount < minImageCount || (maxImageCount is not null && imageCount > maxImageCount.Value))
+            if (!addedKeys.Add(GetCycleRandomKey(candidate)))
             {
                 continue;
             }
 
-            var key = string.IsNullOrWhiteSpace(seriesName) ? $"folder:{candidate.Id}" : $"series:{seriesName.Trim()}";
-            if (!addedKeys.Add(key))
-            {
-                continue;
-            }
-
-            result.Add(!string.IsNullOrWhiteSpace(seriesName) && firstSeriesFolders.TryGetValue(seriesName, out var firstFolder)
+            var representative = !string.IsNullOrWhiteSpace(seriesName) && firstSeriesFolders.TryGetValue(seriesName, out var firstFolder)
                 ? firstFolder
-                : candidate);
+                : candidate;
+            result.Add((representative, imageCount));
         }
 
         return result;
